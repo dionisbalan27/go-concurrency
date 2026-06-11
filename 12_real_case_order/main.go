@@ -7,73 +7,33 @@ import (
 	"time"
 )
 
-// ============================================================
-//  REAL CASE: SISTEM ORDER MAKANAN ONLINE (v2 — dengan error handling)
-// ============================================================
-//
-//  PELAJARAN DARI VERSI SEBELUMNYA:
-//  Pembayaran dan notifikasi dijalankan BERSAMAAN — ini salah!
-//  Kalau pembayaran gagal tapi notifikasi sudah terkirim,
-//  pelanggan dapat notif "order berhasil" padahal bayarnya gagal.
-//
-//  URUTAN YANG BENAR:
-//
-//    STEP 1 — Sequential (ada ketergantungan, tidak bisa paralel):
-//      cek stok → proses pembayaran
-//      Kalau salah satu gagal → BERHENTI, rollback stok
-//
-//    STEP 2 — Concurrent (independen, boleh paralel):
-//      Setelah pembayaran SUKSES, baru jalankan bersamaan:
-//        → kirim email konfirmasi
-//        → kirim push notifikasi
-//        → update riwayat order
-//      Kalau salah satu gagal → tidak kritis, catat di log saja
-//
-//  VISUALISASI:
-//
-//    cek stok ──► bayar ──► SUKSES
-//                               │
-//                               ├── go kirimEmail()    ──┐
-//                               ├── go kirimPushNotif() ──┤ bersamaan
-//                               └── go updateRiwayat()  ──┘
-//
-//  TEKNIK BARU DI VERSI INI:
-//  → Rollback stok kalau pembayaran gagal
-//  → Simulasi pembayaran bisa gagal (30% kemungkinan)
-//  → Notifikasi paralel hanya dijalankan setelah bayar sukses
-// ============================================================
-
-// ── Tipe Data ────────────────────────────────────────────────
-
 type Order struct {
-	ID        int
-	Menu      string
-	Harga     int
-	Pelanggan string
+	ID       int
+	Menu     string
+	Price    int
+	Customer string
 }
 
-type HasilProses struct {
+type ProcessResult struct {
 	OrderID int
-	Sukses  bool
-	Pesan   string
+	Success bool
+	Message string
 }
 
-type HasilNotifikasi struct {
-	Tipe  string
-	Pesan string
-	Err   error
+type NotifResult struct {
+	Type    string
+	Message string
+	Err     error
 }
 
-// ── Stok Manager — pakai MUTEX ───────────────────────────────
-
-type StokManager struct {
-	mu   sync.RWMutex
-	stok map[string]int
+type StockManager struct {
+	mu    sync.RWMutex
+	stock map[string]int
 }
 
-func NewStokManager() *StokManager {
-	return &StokManager{
-		stok: map[string]int{
+func NewStockManager() *StockManager {
+	return &StockManager{
+		stock: map[string]int{
 			"Nasi Goreng": 5,
 			"Mie Ayam":    4,
 			"Soto":        3,
@@ -81,148 +41,126 @@ func NewStokManager() *StokManager {
 	}
 }
 
-func (s *StokManager) KurangiStok(menu string) bool {
+func (s *StockManager) DecreaseStock(menu string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stok[menu] <= 0 {
+	if s.stock[menu] <= 0 {
 		return false
 	}
-	s.stok[menu]--
+	s.stock[menu]--
 	return true
 }
 
-func (s *StokManager) RollbackStok(menu string) {
-	// kembalikan stok kalau pembayaran gagal
+func (s *StockManager) RollbackStock(menu string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stok[menu]++
+	s.stock[menu]++
 }
 
-func (s *StokManager) TampilStok() {
+func (s *StockManager) DisplayStock() {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for menu, jumlah := range s.stok {
-		fmt.Printf("    %-15s: %d porsi\n", menu, jumlah)
+	for menu, count := range s.stock {
+		fmt.Printf("    %-15s: %d servings\n", menu, count)
 	}
 }
 
-// ── STEP 1: Pembayaran — Sequential, bisa gagal ──────────────
-
-func prosesPembayaran(order Order) error {
+func processPayment(order Order) error {
 	time.Sleep(time.Duration(rand.Intn(150)+100) * time.Millisecond)
 
-	// simulasi 30% kemungkinan gagal (kartu ditolak, saldo kurang, dll)
 	if rand.Intn(10) < 3 {
-		return fmt.Errorf("pembayaran ditolak — saldo tidak cukup")
+		return fmt.Errorf("payment declined — insufficient balance")
 	}
 	return nil
 }
 
-// ── STEP 2: Notifikasi — Concurrent, setelah bayar sukses ────
-//
-// Dijalankan HANYA setelah pembayaran berhasil.
-// Ketiga notifikasi ini independen — boleh paralel.
-// Kalau salah satu gagal, tidak membatalkan order.
-
-func kirimEmail(order Order, ch chan<- HasilNotifikasi) {
+func sendEmail(order Order, ch chan<- NotifResult) {
 	time.Sleep(time.Duration(rand.Intn(100)+50) * time.Millisecond)
-	ch <- HasilNotifikasi{
-		Tipe:  "Email",
-		Pesan: fmt.Sprintf("email konfirmasi → %s@mail.com", order.Pelanggan),
+	ch <- NotifResult{
+		Type:    "Email",
+		Message: fmt.Sprintf("confirmation email → %s@mail.com", order.Customer),
 	}
 }
 
-func kirimPushNotif(order Order, ch chan<- HasilNotifikasi) {
+func sendPushNotif(order Order, ch chan<- NotifResult) {
 	time.Sleep(time.Duration(rand.Intn(80)+30) * time.Millisecond)
-	ch <- HasilNotifikasi{
-		Tipe:  "Push",
-		Pesan: fmt.Sprintf("push notif → HP %s", order.Pelanggan),
+	ch <- NotifResult{
+		Type:    "Push",
+		Message: fmt.Sprintf("push notification → phone %s", order.Customer),
 	}
 }
 
-func updateRiwayat(order Order, ch chan<- HasilNotifikasi) {
+func updateHistory(order Order, ch chan<- NotifResult) {
 	time.Sleep(time.Duration(rand.Intn(60)+20) * time.Millisecond)
-	ch <- HasilNotifikasi{
-		Tipe:  "Riwayat",
-		Pesan: fmt.Sprintf("riwayat order #%d tersimpan", order.ID),
+	ch <- NotifResult{
+		Type:    "History",
+		Message: fmt.Sprintf("order history #%d saved", order.ID),
 	}
 }
 
-func jalankanNotifikasi(order Order) {
-	// 3 notifikasi jalan bersamaan setelah pembayaran sukses
-	ch := make(chan HasilNotifikasi, 3)
+func runNotifications(order Order) {
+	ch := make(chan NotifResult, 3)
 
-	go kirimEmail(order, ch)
-	go kirimPushNotif(order, ch)
-	go updateRiwayat(order, ch)
+	go sendEmail(order, ch)
+	go sendPushNotif(order, ch)
+	go updateHistory(order, ch)
 
-	// kumpulkan hasil semua notifikasi
 	for range 3 {
-		hasil := <-ch
-		if hasil.Err != nil {
-			fmt.Printf("      [WARN] %s gagal: %v\n", hasil.Tipe, hasil.Err)
+		result := <-ch
+		if result.Err != nil {
+			fmt.Printf("      [WARN] %s failed: %v\n", result.Type, result.Err)
 		} else {
-			fmt.Printf("      [%s] %s\n", hasil.Tipe, hasil.Pesan)
+			fmt.Printf("      [%s] %s\n", result.Type, result.Message)
 		}
 	}
 }
 
-// ── Proses Order: gabungan sequential + concurrent ───────────
+func processOrder(order Order, stock *StockManager) ProcessResult {
+	prefix := fmt.Sprintf("Order #%d (%s - %s)", order.ID, order.Menu, order.Customer)
 
-func prosesOrder(order Order, stok *StokManager) HasilProses {
-	prefix := fmt.Sprintf("Order #%d (%s - %s)", order.ID, order.Menu, order.Pelanggan)
-
-	// STEP 1a: Cek & kurangi stok (sequential — harus duluan)
-	if !stok.KurangiStok(order.Menu) {
-		return HasilProses{
+	if !stock.DecreaseStock(order.Menu) {
+		return ProcessResult{
 			OrderID: order.ID,
-			Sukses:  false,
-			Pesan:   fmt.Sprintf("%s → GAGAL: stok habis", prefix),
+			Success: false,
+			Message: fmt.Sprintf("%s → FAILED: out of stock", prefix),
 		}
 	}
 
-	// STEP 1b: Proses pembayaran (sequential — harus setelah stok)
-	if err := prosesPembayaran(order); err != nil {
-		// ROLLBACK stok karena bayar gagal!
-		stok.RollbackStok(order.Menu)
-		return HasilProses{
+	if err := processPayment(order); err != nil {
+		stock.RollbackStock(order.Menu)
+		return ProcessResult{
 			OrderID: order.ID,
-			Sukses:  false,
-			Pesan:   fmt.Sprintf("%s → GAGAL: %v (stok dikembalikan)", prefix, err),
+			Success: false,
+			Message: fmt.Sprintf("%s → FAILED: %v (stock rolled back)", prefix, err),
 		}
 	}
 
-	// STEP 2: Notifikasi (concurrent — hanya setelah bayar sukses)
-	fmt.Printf("  ✓ %s → pembayaran sukses, kirim notifikasi...\n", prefix)
-	jalankanNotifikasi(order)
+	fmt.Printf("  ✓ %s → payment successful, sending notifications...\n", prefix)
+	runNotifications(order)
 
-	return HasilProses{
+	return ProcessResult{
 		OrderID: order.ID,
-		Sukses:  true,
-		Pesan:   fmt.Sprintf("%s → SELESAI (Rp %s)", prefix, formatRupiah(order.Harga)),
+		Success: true,
+		Message: fmt.Sprintf("%s → DONE (Rp %s)", prefix, formatIDR(order.Price)),
 	}
 }
 
-// ── Rekap Pendapatan — pakai CHANNEL ─────────────────────────
-
-func rekapPendapatan(ch <-chan int, selesai chan<- int) {
+func tallyRevenue(ch <-chan int, done chan<- int) {
 	total := 0
-	for harga := range ch {
-		total += harga
+	for price := range ch {
+		total += price
 	}
-	selesai <- total
+	done <- total
 }
-
-// ── Main ─────────────────────────────────────────────────────
 
 func main() {
-	fmt.Println("=== SISTEM ORDER MAKANAN (v2 — dengan error handling) ===")
+	fmt.Println("=== FOOD ORDER SYSTEM (v2 — with error handling) ===")
 	fmt.Println()
 
-	stok := NewStokManager()
+	stock := NewStockManager()
 
-	fmt.Println("Stok awal:")
-	stok.TampilStok()
+	fmt.Println("Initial stock:")
+	stock.DisplayStock()
 	fmt.Println()
 
 	orders := []Order{
@@ -238,11 +176,11 @@ func main() {
 		{10, "Mie Ayam", 15000, "Joko"},
 	}
 
-	chPendapatan := make(chan int, len(orders))
-	chTotal := make(chan int)
-	go rekapPendapatan(chPendapatan, chTotal)
+	chRevenue := make(chan int, len(orders))
+	chDone := make(chan int)
+	go tallyRevenue(chRevenue, chDone)
 
-	fmt.Printf("Memproses %d order secara bersamaan...\n", len(orders))
+	fmt.Printf("Processing %d orders concurrently...\n", len(orders))
 	fmt.Println()
 
 	var wg sync.WaitGroup
@@ -252,36 +190,36 @@ func main() {
 		wg.Add(1)
 		go func(o Order) {
 			defer wg.Done()
-			hasil := prosesOrder(o, stok)
-			if hasil.Sukses {
-				chPendapatan <- o.Harga
+			result := processOrder(o, stock)
+			if result.Success {
+				chRevenue <- o.Price
 			} else {
-				fmt.Printf("  ✗ %s\n", hasil.Pesan)
+				fmt.Printf("  ✗ %s\n", result.Message)
 			}
 		}(order)
 	}
 
 	wg.Wait()
-	close(chPendapatan)
-	total := <-chTotal
+	close(chRevenue)
+	total := <-chDone
 
 	fmt.Println()
-	fmt.Printf("Selesai dalam : %v\n", time.Since(start))
+	fmt.Printf("Completed in: %v\n", time.Since(start))
 	fmt.Println()
-	fmt.Println("Stok akhir:")
-	stok.TampilStok()
+	fmt.Println("Final stock:")
+	stock.DisplayStock()
 	fmt.Println()
-	fmt.Printf("Total pendapatan: Rp %s\n", formatRupiah(total))
+	fmt.Printf("Total revenue: Rp %s\n", formatIDR(total))
 }
 
-func formatRupiah(angka int) string {
-	s := fmt.Sprintf("%d", angka)
-	hasil := ""
+func formatIDR(amount int) string {
+	s := fmt.Sprintf("%d", amount)
+	result := ""
 	for i, c := range s {
 		if i > 0 && (len(s)-i)%3 == 0 {
-			hasil += "."
+			result += "."
 		}
-		hasil += string(c)
+		result += string(c)
 	}
-	return hasil
+	return result
 }
